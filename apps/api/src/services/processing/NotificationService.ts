@@ -219,11 +219,12 @@ export interface ClientJobFailedAlert {
     emailSubject: string;
     filenames:    string[];
     /**
-     * no_movement: every statement says nothing came in or went out.
-     * client:      the files could not be read (wrong kind of file, no transactions found).
-     * system:      our side failed.
+     * no_movement:    every statement says nothing came in or went out.
+     * not_statements: the files are invoices, not bank statements.
+     * client:         the files could not be read (wrong kind of file, no transactions found).
+     * system:         our side failed.
      */
-    reason:       'no_movement' | 'client' | 'system';
+    reason:       'no_movement' | 'not_statements' | 'client' | 'system';
     /** For no_movement: each statement and its balance. */
     statements?:  EmptyStatement[];
 }
@@ -241,7 +242,11 @@ export interface ClientJobFailedAlert {
  */
 export function notifyClientJobFailed(alert: ClientJobFailedAlert): void {
     const replySubject = /^re:/i.test(alert.emailSubject) ? alert.emailSubject : `Re: ${alert.emailSubject}`;
-    const files = alert.filenames.join(', ');
+    // A batch can hold dozens of files; name a few and count the rest.
+    const SHOWN = 5;
+    const more  = alert.filenames.length - SHOWN;
+    const files   = more > 0 ? `${alert.filenames.slice(0, SHOWN).join(', ')} and ${more} more` : alert.filenames.join(', ');
+    const filesBg = more > 0 ? `${alert.filenames.slice(0, SHOWN).join(', ')} и още ${more}` : alert.filenames.join(', ');
     const fmt   = (n?: number) => n == null ? '?' : `£${n.toFixed(2).replace(/\B(?=(\d{3})+(?!\d))/g, ',')}`;
     const balance = (s: EmptyStatement) => s.openingBalance === s.closingBalance
         ? fmt(s.closingBalance)
@@ -258,6 +263,13 @@ export function notifyClientJobFailed(alert: ClientJobFailedAlert): void {
                 'This often means the statements are for a different account, such as a savings or deposit account, rather than the account the payments go through.',
             ],
             todo:  'If there is another account, please send its statements for the same period in a new email.',
+        },
+        not_statements: {
+            title: 'Not processed — the files are invoices, not bank statements',
+            why:   [
+                `The attached ${alert.filenames.length === 1 ? 'file is an invoice' : `${alert.filenames.length} files are invoices`}, not bank statements. Acctos reads bank statements only, so nothing was processed.`,
+            ],
+            todo:  'For a report from the bank account, please send the bank statements for the same period in a new email.',
         },
         client: {
             title: 'Statement not processed — no transactions could be read',
@@ -282,6 +294,13 @@ export function notifyClientJobFailed(alert: ClientJobFailedAlert): void {
             ],
             todo:  'Ако има друга сметка, моля изпратете нейните извлечения за същия период в нов имейл.',
         },
+        not_statements: {
+            title: 'Не е обработено — файловете са фактури, а не банкови извлечения',
+            why:   [
+                `${alert.filenames.length === 1 ? 'Прикаченият файл е фактура' : `Прикачените ${alert.filenames.length} файла са фактури`}, а не банкови извлечения. Acctos обработва само банкови извлечения, затова нищо не беше обработено.`,
+            ],
+            todo:  'За отчет от банковата сметка, моля изпратете банковите извлечения за същия период в нов имейл.',
+        },
         client: {
             title: 'Извлечението не е обработено — не успяхме да прочетем транзакции',
             why:   ['Не успяхме да прочетем нито една транзакция от прикачените файлове.'],
@@ -301,7 +320,7 @@ export function notifyClientJobFailed(alert: ClientJobFailedAlert): void {
         'If you have any questions, please reply to this email.',
         '', '---', '',
         bg.title, '', 'Здравейте,', '',
-        `Получихме Вашия имейл „${alert.emailSubject}“ (${files}), но той не беше обработен.`,
+        `Получихме Вашия имейл „${alert.emailSubject}“ (${filesBg}), но той не беше обработен.`,
         '', ...bg.why, '', bg.todo, '',
         'Ако имате въпроси, моля отговорете на този имейл.',
     ].join('\n');
@@ -331,7 +350,7 @@ export function notifyClientJobFailed(alert: ClientJobFailedAlert): void {
     const html = `<!DOCTYPE html><html><body style="font-family:Arial,sans-serif;font-size:15px;color:#111827;max-width:600px;margin:0 auto;padding:24px">
       ${section(en, 'Hi,', `We received your email ${subj} (${esc(files)}), but it was not processed.`, 'If you have any questions, please reply to this email.')}
       <hr style="border:none;border-top:1px solid #e5e7eb;margin:32px 0">
-      ${section(bg, 'Здравейте,', `Получихме Вашия имейл ${subj} (${esc(files)}), но той не беше обработен.`, 'Ако имате въпроси, моля отговорете на този имейл.')}
+      ${section(bg, 'Здравейте,', `Получихме Вашия имейл ${subj} (${esc(filesBg)}), но той не беше обработен.`, 'Ако имате въпроси, моля отговорете на този имейл.')}
     </body></html>`;
 
     const sendTo = (to: string) => sendMailgunMessage({ from: FROM_EMAIL, to, subject: replySubject, text, html })
@@ -1070,32 +1089,45 @@ export function notifyProcessingBlocked(alert: ProcessingBlockedAlert): void {
 
 // ── Team: unknown bank — AI fallback was used ─────────────────────────────────
 
+export interface UnknownBankFile {
+    filename:    string;
+    txCount:     number;
+    ocrExcerpt?: string;
+}
+
 export interface UnknownBankAlert {
     jobId:          string;
     tenantId?:      string;
     emailSubject?:  string;
-    filename:       string;
-    txCount:        number;
-    ocrExcerpt?:    string;
+    /** Every file of the job that the AI fallback read — one email for all of them. */
+    files:          UnknownBankFile[];
 }
 
 export function notifyUnknownBank(alert: UnknownBankAlert): void {
-    const clientName = alert.emailSubject ?? alert.filename;
-    const excerpt = alert.ocrExcerpt
-        ? alert.ocrExcerpt.slice(0, 400).replace(/\s+/g, ' ').trim()
+    if (!alert.files.length) return;
+    const clientName = alert.emailSubject ?? alert.files[0].filename;
+    const excerpt = alert.files[0].ocrExcerpt
+        ? alert.files[0].ocrExcerpt.slice(0, 400).replace(/\s+/g, ' ').trim()
         : '(unavailable)';
+    const total = alert.files.reduce((s, f) => s + f.txCount, 0);
+    const one = alert.files.length === 1;
 
     const subject = `[Acctos] Unknown bank — AI fallback used — ${clientName}`;
     const text = [
         `Client: ${clientName}`,
         `Date: ${ukTimeStr()}`,
         ``,
-        `File: ${alert.filename}`,
-        `Transactions extracted by AI fallback: ${alert.txCount}`,
+        ...(one ? [
+            `File: ${alert.files[0].filename}`,
+            `Transactions extracted by AI fallback: ${total}`,
+        ] : [
+            `Files read by AI fallback: ${alert.files.length}, ${total} transactions in all`,
+            ...alert.files.map(f => `  • ${f.filename}: ${f.txCount}`),
+        ]),
         `Tenant: ${alert.tenantId ?? 'unknown'}`,
         `Job ID: ${alert.jobId}`,
         ``,
-        `OCR excerpt (first 400 chars):`,
+        `OCR excerpt (first 400 chars${one ? '' : ' of the first file'}):`,
         `  ${excerpt}`,
         ``,
         `What to do:`,

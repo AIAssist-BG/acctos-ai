@@ -11,8 +11,8 @@ import { parseExcel } from './ExcelParser.js';
 import { buildPdfOutputExcel, buildExcelOutputExcel, buildVatOutputExcel, VatStats } from './ExcelOutputBuilder.js';
 import { Cell, ParsedTransaction, ParseResult } from './parsers/shared.js';
 import { computeVerification, applyCatVerification, logVerificationSummary, computeChainVerification, earliestTransactionDate } from './Verification.js';
-import { NoMovementError, noMovementError, EmptyFile } from './noMovement.js';
-import { notifyClientJobFailed, notifyParserError,notifyChainGap, notifyJobFailed,notifyInsufficientFiles, notifyDuplicatesRemoved, notifyProcessingComplete, notifyTeamIssuesSummary, notifyClientIssuesSummary, notifyUnknownBank, notifyProcessingBlocked, ClientIssueItem, BankSummary } from './NotificationService.js';
+import { NoMovementError, NotStatementsError, explainEmptyBatch, EmptyFile } from './emptyBatch.js';
+import { notifyClientJobFailed, notifyParserError,notifyChainGap, notifyJobFailed,notifyInsufficientFiles, notifyDuplicatesRemoved, notifyProcessingComplete, notifyTeamIssuesSummary, notifyClientIssuesSummary, notifyUnknownBank, UnknownBankFile, notifyProcessingBlocked, ClientIssueItem, BankSummary } from './NotificationService.js';
 import { JobSummary, AdminIssue } from './JobStore.js';
 import {
     getAzureCacheEntry, saveAzureCache,
@@ -148,6 +148,8 @@ function tellClientJobFailed(err: unknown, errorType: 'client' | 'system', email
     if (!emailSubject || !senderEmail) return;
     if (err instanceof NoMovementError) {
         notifyClientJobFailed({ emailSubject, filenames, reason: 'no_movement', statements: err.statements });
+    } else if (err instanceof NotStatementsError) {
+        notifyClientJobFailed({ emailSubject, filenames, reason: 'not_statements' });
     } else {
         notifyClientJobFailed({ emailSubject, filenames, reason: errorType });
     }
@@ -422,6 +424,10 @@ async function runBatchJob(jobId: string, files: FileInput[], tracking?: Trackin
         // before the duplicate-statement skip: empty statements of one account all share
         // the same balance, so all but the first would otherwise be skipped as duplicates.
         const emptyFiles: EmptyFile[] = [];
+        // Files read with the AI fallback (bank not recognised). Reported in one team email
+        // once the job has a result — not one email per file. A batch of 33 invoices once
+        // sent 33 copies to each team member, before failing with its own alert anyway.
+        const unknownBankFiles: UnknownBankFile[] = [];
 
         for (let fi = 0; fi < files.length; fi++) {
             const { filename, mimeType, buffer } = files[fi];
@@ -628,18 +634,11 @@ async function runBatchJob(jobId: string, files: FileInput[], tracking?: Trackin
             const { transactions: fileTransactions, statementTotals, ascending: fileAscending } = parseResult;
             if (fileAscending) ascending = true;
             console.log(`[Orchestrator] File ${fi + 1}/${files.length} "${filename}": ${fileTransactions.length} transactions`);
-            if (fileTransactions.length === 0) emptyFiles.push({ filename, statementTotals });
+            if (fileTransactions.length === 0) emptyFiles.push({ filename, statementTotals, content: combinedContent.slice(0, 5000) });
 
             if (bankType === 'generic') {
                 if (!adminImport) {
-                    notifyUnknownBank({
-                        jobId,
-                        tenantId:     tracking?.tenantId,
-                        emailSubject: emailSubject ?? filename,
-                        filename,
-                        txCount:      fileTransactions.length,
-                        ocrExcerpt:   combinedContent,
-                    });
+                    unknownBankFiles.push({ filename, txCount: fileTransactions.length, ocrExcerpt: combinedContent.slice(0, 400) });
                 } else {
                     adminIssues.push({ level: 'warning', title: `Unknown bank: "${filename}"`, details: `${fileTransactions.length} transactions extracted using generic parser` });
                 }
@@ -796,7 +795,13 @@ async function runBatchJob(jobId: string, files: FileInput[], tracking?: Trackin
         }
 
         if (allTransactions.length === 0) {
-            throw noMovementError(files.length, emptyFiles) ?? new Error('No transactions found in any of the uploaded files');
+            throw explainEmptyBatch(files.length, emptyFiles) ?? new Error('No transactions found in any of the uploaded files');
+        }
+
+        // The job has transactions to report: one email for every file the AI fallback read.
+        // (A job that failed above has already said so in its own alert.)
+        if (unknownBankFiles.length > 0) {
+            notifyUnknownBank({ jobId, tenantId: tracking?.tenantId, emailSubject: emailSubject ?? files[0].filename, files: unknownBankFiles });
         }
 
         // Sort by date, preserving the bank's natural order (ascending for Mettle, descending for all others)
@@ -1065,6 +1070,8 @@ async function runBatchJob(jobId: string, files: FileInput[], tracking?: Trackin
                 errorType,
                 ...(err instanceof NoMovementError ? {
                     action: 'Nothing to fix: the statements were read and have no transactions. The client has been told and asked for the statements of the account the payments go through.',
+                } : err instanceof NotStatementsError ? {
+                    action: 'Nothing to fix: the client sent invoices, not bank statements. The client has been told that only bank statements are processed.',
                 } : {}),
             });
             tellClientJobFailed(err, errorType, emailSubject, senderEmail, files.map(f => f.filename));
@@ -1364,9 +1371,7 @@ async function runJob(jobId: string, filename: string, mimeType: string, fileBuf
                     jobId,
                     tenantId:     tracking?.tenantId,
                     emailSubject: emailSubject ?? filename,
-                    filename,
-                    txCount:      transactions.length,
-                    ocrExcerpt:   combinedContent,
+                    files:        [{ filename, txCount: transactions.length, ocrExcerpt: combinedContent.slice(0, 400) }],
                 });
             } else if (bankType === 'generic' && adminImport) {
                 // Update the already-pushed issue with the actual transaction count
