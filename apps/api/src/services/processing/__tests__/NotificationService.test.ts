@@ -23,7 +23,7 @@ vi.mock('../../MailgunService.js', () => ({
     sendMailgunMessage: async (opts: SendOpts) => { sent.push(opts); },
 }));
 
-import { notifyProcessingComplete, ProcessingCompleteAlert, notifyProcessingBlocked, notifyPaymentFailed, PaymentFailedAlert, notifyClientJobFailed, ClientJobFailedAlert, notifyJobFailed } from '../NotificationService.js';
+import { notifyProcessingComplete, ProcessingCompleteAlert, notifyProcessingBlocked, notifyPaymentFailed, PaymentFailedAlert, notifyClientJobFailed, ClientJobFailedAlert, notifyJobFailed, notifyUnknownBank } from '../NotificationService.js';
 
 const DRIVE_URL = 'https://docs.google.com/spreadsheets/d/EXAMPLE/edit';
 
@@ -300,5 +300,95 @@ describe('notifyJobFailed', () => {
 
         expect(team.text).toContain('What to do:\n  Nothing to fix.');
         expect(team.text).not.toContain('unsupported bank');
+    });
+});
+
+/**
+ * Origin: a VAT email with 33 self-billed invoices and no bank statement. The client
+ * was told the files "could not be read", in a notice that listed all 33 file names.
+ */
+describe('notifyClientJobFailed – invoices instead of statements', () => {
+    const names = Array.from({ length: 33 }, (_, i) => `Self Billed Invoice - FI${1000 + i}.pdf`);
+
+    async function failed(a: ClientJobFailedAlert) {
+        notifyClientJobFailed(a);
+        await new Promise(r => setTimeout(r, 0));
+        return sent.find(m => m.to === 'client@example.test')!;
+    }
+
+    it('says the files are invoices and only bank statements are processed', async () => {
+        const client = await failed({ emailSubject: 'VAT return EXAMPLE LTD', filenames: names, reason: 'not_statements' });
+
+        expect(client.subject).toBe('Re: VAT return EXAMPLE LTD');
+        expect(client.text).toContain('the files are invoices, not bank statements');
+        expect(client.text).toContain('The attached 33 files are invoices, not bank statements. Acctos reads bank statements only');
+        expect(client.text).toContain('please send the bank statements for the same period in a new email');
+        expect(client.text).toContain('Прикачените 33 файла са фактури, а не банкови извлечения');
+        expect(client.text).not.toContain('could not read');
+    });
+
+    it('names the first five files and counts the rest, in both languages', async () => {
+        const client = await failed({ emailSubject: 'VAT return EXAMPLE LTD', filenames: names, reason: 'not_statements' });
+
+        expect(client.text).toContain('Self Billed Invoice - FI1004.pdf and 28 more)');
+        expect(client.text).toContain('Self Billed Invoice - FI1004.pdf и още 28)');
+        expect(client.text).not.toContain('FI1005');
+        expect(client.html).not.toContain('FI1005');
+    });
+
+    it('lists every file when there are five or fewer', async () => {
+        const client = await failed({ emailSubject: 'X', filenames: names.slice(0, 5), reason: 'not_statements' });
+
+        expect(client.text).toContain('FI1004.pdf)');
+        expect(client.text).not.toContain('more)');
+        expect(client.text).toContain('The attached 5 files are invoices');
+    });
+
+    it('words a single invoice in the singular', async () => {
+        const client = await failed({ emailSubject: 'X', filenames: ['inv.pdf'], reason: 'not_statements' });
+
+        expect(client.text).toContain('The attached file is an invoice, not bank statements');
+        expect(client.text).toContain('Прикаченият файл е фактура');
+    });
+});
+
+/**
+ * Origin: the same 33-invoice email sent one "Unknown bank" alert per file — 33
+ * copies to each team member. The job now sends one, listing the files.
+ */
+describe('notifyUnknownBank', () => {
+    async function unknown(a: Parameters<typeof notifyUnknownBank>[0]) {
+        notifyUnknownBank(a);
+        await new Promise(r => setTimeout(r, 0));
+        return sent.filter(m => m.to === 'team@example.test');
+    }
+
+    it('sends one email for all the files of a job, with each file\'s count', async () => {
+        const team = await unknown({
+            jobId: 'j1', emailSubject: 'EXAMPLE LTD VAT',
+            files: [
+                { filename: 'a.pdf', txCount: 10, ocrExcerpt: 'EXAMPLE BANK statement' },
+                { filename: 'b.pdf', txCount: 5,  ocrExcerpt: 'other' },
+            ],
+        });
+
+        expect(team).toHaveLength(1);
+        expect(team[0].subject).toBe('[Acctos] Unknown bank — AI fallback used — EXAMPLE LTD VAT');
+        expect(team[0].text).toContain('Files read by AI fallback: 2, 15 transactions in all');
+        expect(team[0].text).toContain('  • a.pdf: 10');
+        expect(team[0].text).toContain('  • b.pdf: 5');
+        expect(team[0].text).toContain('EXAMPLE BANK statement');
+    });
+
+    it('keeps the single-file wording for one file', async () => {
+        const team = await unknown({ jobId: 'j2', files: [{ filename: 'a.pdf', txCount: 7 }] });
+
+        expect(team).toHaveLength(1);
+        expect(team[0].subject).toBe('[Acctos] Unknown bank — AI fallback used — a.pdf');
+        expect(team[0].text).toContain('File: a.pdf\nTransactions extracted by AI fallback: 7');
+    });
+
+    it('sends nothing for no files', async () => {
+        expect(await unknown({ jobId: 'j3', files: [] })).toHaveLength(0);
     });
 });
