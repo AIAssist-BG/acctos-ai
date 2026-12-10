@@ -189,7 +189,9 @@ export function applyVendorRule(description: string, rules: VendorRule[]): strin
 
 const BATCH_SIZE     = 25;
 const PARALLEL_LIMIT = 10;
-const MODEL          = 'gpt-5-nano';
+// gpt-5-nano is shut down by OpenAI on 2026-12-11; gpt-6-luna is its named replacement
+// (developers.openai.com/api/docs/deprecations).
+const MODEL          = 'gpt-6-luna';
 
 // ── Description normalization (strip UK bank noise before sending to AI) ──────
 const BANK_PREFIX_RE = /^(?:(?:DEBIT CARD|CARD)\s+(?:PURCHASE\s*)?|DIRECT DEBIT\s+TO\s+|STANDING ORDER\s+TO\s+|FASTER PAYMENT\s+(?:TO\s+)?|BILL PAYMENT\s+TO\s+|ONLINE\s+(?:PURCHASE|PAYMENT)\s*(?:TO\s+)?)/i;
