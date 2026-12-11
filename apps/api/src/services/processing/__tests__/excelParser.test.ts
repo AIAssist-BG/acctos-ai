@@ -86,3 +86,19 @@ describe('parseExcel: amounts with a sign the reader does not know', () => {
         ]);
     });
 });
+
+describe('parseExcel: the layout request', () => {
+    it('asks gpt-6-luna with low reasoning effort by default', async () => {
+        delete process.env.OPENAI_MODEL_EXTRACT;
+        const sheet = XLSX.utils.aoa_to_sheet([
+            ['Date', 'Description', 'Money in', 'Money Out', 'Balance'],
+            ['01/07/2026', 'EXAMPLE PAYMENT', '', '12.50', '87.50'],
+        ]);
+        const wb = XLSX.utils.book_new();
+        XLSX.utils.book_append_sheet(wb, sheet, 'Sheet1');
+        await parseExcel(XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' }));
+        const [url, init] = vi.mocked(fetch).mock.calls[0];
+        expect(url).toBe('https://api.openai.com/v1/chat/completions');
+        expect(JSON.parse(String(init?.body))).toMatchObject({ model: 'gpt-6-luna', reasoning_effort: 'low' });
+    });
+});
