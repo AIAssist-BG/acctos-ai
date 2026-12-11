@@ -204,9 +204,15 @@ async function callOpenAI(systemPrompt: string, userContent: string, jsonMode: b
     const apiKey = process.env.OPENAI_API_KEY;
     if (!apiKey || openAIQuotaExhausted) return callClaude(systemPrompt, userContent);
 
-    const model = process.env.OPENAI_MODEL_EXTRACT || 'gpt-4o';
+    // gpt-4o is shut down by OpenAI on 2027-01-14; gpt-6-luna is its named replacement
+    // (developers.openai.com/api/docs/deprecations), as in AssistantCategorizer.
+    // reasoning_effort is Chat Completions' form of the categorizer's reasoning.effort.
+    // Only reasoning models accept it: a non-reasoning OPENAI_MODEL_EXTRACT gets a 400
+    // and every schema detection falls back to Claude.
+    const model = process.env.OPENAI_MODEL_EXTRACT || 'gpt-6-luna';
     const body: any = {
         model,
+        reasoning_effort: 'low',
         messages: [
             { role: 'system', content: systemPrompt },
             { role: 'user', content: userContent },
